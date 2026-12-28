@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Minhas Contas</title>
+<meta name="theme-color" content="#2f63d6">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icone-192.png">
+<link rel="apple-touch-icon" href="icone-192.png">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+
+<div id="aviso" class="aviso" hidden></div>
+
+<main id="tela"></main>
+
+<nav class="nav">
+  <button data-aba="mes" class="on"><i>📅</i>Mês</button>
+  <button data-aba="guardado"><i>🐷</i>Guardado</button>
+  <button data-aba="meses"><i>📊</i>Resumo</button>
+  <button data-aba="mais"><i>⚙️</i>Mais</button>
+</nav>
+
+<div id="modal" class="modal" hidden><div class="modal-cx" id="modal-cx"></div></div>
+<div id="toast" class="toast" hidden></div>
+
+<script src="app.js"></script>
+</body>
+</html>
