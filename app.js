@@ -6,6 +6,12 @@ var CHAVE = 'minhas-contas';
 var S = null;      // estado
 var V = { aba: 'mes', mes: null, fCat: '', fPg: '', planilha: false, anoResumo: null };
 
+/* Copia automatica para a planilha de backup no Google. O endereco e fixo aqui (nao vem do link),
+   para ninguem conseguir desviar os dados com um link falso. O link so traz o codigo da pessoa. */
+var BACKUP_URL = 'https://script.google.com/macros/s/AKfycbzJPm0sVDOP97Nyd1v3_KvJr2gW017Zjdb0Ss6MZ8jF9nhGS4VxhpDFXKP6ZEb2FEOo/exec';
+var CHAVE_BK = 'minhas-contas-backup';
+var BK = null;     // {codigo, nome, ligadoEm, ultimoOk, ultimoErro, hashEnviado}
+
 /* ---------- utilidades ---------- */
 function $(sel, base) { return (base || document).querySelector(sel); }
 function el(tag, attrs, txt) {
@@ -99,6 +105,7 @@ function salvar() {
   } catch (e) {
     alert('Não consegui salvar no aparelho. Use "Exportar base" em Mais para não perder os dados.');
   }
+  bkAgendar();
 }
 
 /* ---------- calculos ---------- */
@@ -176,7 +183,9 @@ function render() {
 function avisoBackup() {
   var a = $('#aviso');
   var qtd = S.lanc.length + S.movs.length;
-  var precisa = qtd >= 5 && (!S.ultimoBackup || somaMes(mesDe(S.ultimoBackup), 1) <= mesHoje());
+  var ultima = S.ultimoBackup || '';
+  if (bkAtivo() && BK.ultimoOk && dataLocal(BK.ultimoOk) > ultima) ultima = dataLocal(BK.ultimoOk);
+  var precisa = qtd >= 5 && (!ultima || somaMes(mesDe(ultima), 1) <= mesHoje());
   if (!precisa) { a.hidden = true; return; }
   a.hidden = false; a.innerHTML = '';
   a.appendChild(el('span', null, 'Faz tempo que você não salva uma cópia dos seus dados. '));
@@ -881,6 +890,239 @@ function importarBase() {
   inp.click();
 }
 
+/* ---------- copia automatica no Google ---------- */
+/* Regras: o app e a copia principal; nunca manda base vazia; em aparelho novo/vazio, primeiro tenta trazer
+   a copia do Google (BK.pendenteTrazer) e nao envia nada ate isso se resolver; se o Google tiver bem mais
+   dados que o aparelho (erro 'encolheu'), pergunta antes de substituir. */
+var bkOcupado = false, bkTrazendo = false;
+function bkCarregar() {
+  try { BK = JSON.parse(localStorage.getItem(CHAVE_BK) || 'null'); } catch (e) { BK = null; }
+  if (!BK || typeof BK !== 'object' || !BK.codigo) BK = null;
+}
+function bkSalvar() {
+  try { if (BK) localStorage.setItem(CHAVE_BK, JSON.stringify(BK)); else localStorage.removeItem(CHAVE_BK); } catch (e) {}
+}
+function bkAtivo() { return !!(BACKUP_URL && BK && BK.codigo); }
+function bkItens(d) { return ((d && d.lanc) || []).length + ((d && d.movs) || []).length; }
+function bkHash(txt) {
+  var h = 5381;
+  for (var i = 0; i < txt.length; i++) h = ((h << 5) + h + txt.charCodeAt(i)) | 0;
+  return (h >>> 0).toString(36) + '-' + txt.length;
+}
+function dataLocal(iso) {
+  var d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  var p = function (n) { return (n < 10 ? '0' : '') + n; };
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+}
+function quandoTxt(iso) {
+  var dia = dataLocal(iso);
+  if (!dia) return '';
+  var d = new Date(iso), p = function (n) { return (n < 10 ? '0' : '') + n; };
+  return (dia === hoje() ? 'hoje' : diaMes(dia)) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+function bkLimparHash() {
+  try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { location.hash = ''; }
+}
+/* o link que a pessoa recebe: SITE#codigo=XXXX&nome=Fulana */
+function bkLerLink() {
+  var h = location.hash || '';
+  if (h.indexOf('codigo=') < 0) return false;
+  bkLimparHash();
+  if (!BACKUP_URL) return false;   /* versao sem copia automatica: ignora o link */
+  var q = {};
+  h.replace(/^#/, '').split('&').forEach(function (par) {
+    var i = par.indexOf('=');
+    if (i > 0) { try { q[par.slice(0, i)] = decodeURIComponent(par.slice(i + 1).replace(/\+/g, ' ')); } catch (e) {} }
+  });
+  var cod = String(q.codigo || '');
+  if (!/^[A-Za-z0-9]{16,64}$/.test(cod)) { alert('Esse link da cópia automática não está certo. Peça um link novo.'); return false; }
+  if (BK && BK.codigo === cod) { toast('A cópia automática já está ligada.'); return false; }
+  var nome = String(q.nome || '').replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 40);
+  var msg = (BK ? 'Trocar a cópia automática deste aparelho para este link novo' : 'Ligar a cópia automática dos seus dados') +
+    (nome ? ' (' + nome + ')' : '') + '?\n\n' +
+    'OK = ligar. Daqui pra frente, quando tiver internet, seus dados vão sozinhos para uma cópia de segurança no Google.\n' +
+    'Cancelar = não ligar.';
+  if (!confirm(msg)) return false;
+  BK = { codigo: cod, nome: nome, ligadoEm: new Date().toISOString(), ultimoOk: null, ultimoErro: null, hashEnviado: null,
+         pendenteTrazer: bkItens(S) === 0 };
+  bkSalvar();
+  toast('Cópia automática ligada.');
+  return true;
+}
+function bkAgendar(ms) {
+  if (!bkAtivo()) return;
+  clearTimeout(bkAgendar._t);
+  bkAgendar._t = setTimeout(function () { bkEnviar(false); }, ms == null ? 8000 : ms);
+}
+/* decide o que fazer agora: trazer a copia (aparelho novo) ou mandar */
+function bkTentar(ms) {
+  if (!bkAtivo()) return;
+  if (BK.pendenteTrazer) bkTrazer(true); else bkAgendar(ms);
+}
+function bkPost(corpo, manter) {
+  var txt = JSON.stringify(corpo);
+  var op = { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: txt, redirect: 'follow' };
+  if (manter && new Blob([txt]).size < 60000) op.keepalive = true;
+  return fetch(BACKUP_URL, op).then(function (r) {
+    if (!r.ok) return { ok: false, erro: 'resposta' };
+    return r.json().then(null, function () { return { ok: false, erro: 'resposta' }; });
+  });
+}
+function bkMsgErro(erro) {
+  var m = {
+    rede: 'Sem internet agora. O app tenta de novo sozinho depois.',
+    offline: 'Sem internet agora. O app tenta de novo sozinho depois.',
+    codigo: 'Essa cópia automática foi desligada. Peça um link novo.',
+    ocupado: 'O Google está ocupado. O app tenta de novo sozinho depois.',
+    grande: 'Os dados ficaram grandes demais para a cópia. Avise quem cuida do app.',
+    vazia: 'A cópia do Google tem mais dados que este aparelho. Use "Trazer cópia do Google".',
+    encolheu: 'A cópia do Google tem mais dados que este aparelho. Use "Trazer cópia do Google".',
+    aguardando: 'Primeiro o app precisa trazer a cópia do Google. Ele tenta quando tiver internet.',
+    trazendo: 'Buscando a cópia do Google, espere um pouco.',
+    'vazia-local': 'Ainda não tem nada para copiar.',
+    'sem-copia': 'Ainda não existe cópia no Google.',
+    resposta: 'O Google respondeu de um jeito estranho. Avise quem cuida do app.',
+    formato: 'O Google recusou os dados. Avise quem cuida do app.',
+    pedido: 'O Google recusou o pedido. Avise quem cuida do app.',
+    acao: 'O Google recusou o pedido. Avise quem cuida do app.'
+  };
+  return m[erro] || 'Não consegui falar com o Google agora. O app tenta de novo depois.';
+}
+function bkStatus() {
+  if (!BK || !BK.codigo) return 'desligada';
+  if (BK.pendenteTrazer) return 'esperando trazer a cópia';
+  if (BK.ultimoErro) { /* um envio certo apaga o erro, entao se existe erro ele e o mais recente */
+    if (BK.ultimoErro.erro === 'codigo') return 'desligada pelo Google';
+    if (BK.ultimoErro.erro === 'encolheu' || BK.ultimoErro.erro === 'vazia') return 'Google tem mais dados';
+    return 'falhou, tento de novo';
+  }
+  if (!BK.ultimoOk) return 'ainda não enviou';
+  return 'última: ' + quandoTxt(BK.ultimoOk);
+}
+function bkAtualizarTela() {
+  var s = $('#bk-st');
+  if (s) s.textContent = bkStatus();
+  avisoBackup();
+}
+function bkEsperarLivre(n) {
+  if (!bkOcupado || (n || 0) > 200) return Promise.resolve();   /* ate 60 s */
+  return new Promise(function (r) { setTimeout(r, 300); }).then(function () { return bkEsperarLivre((n || 0) + 1); });
+}
+/* forcar = manda mesmo sem mudanca; manter = app sendo fechado (keepalive); aceitarMenor = pessoa confirmou */
+function bkEnviar(forcar, manter, aceitarMenor) {
+  if (!bkAtivo()) return Promise.resolve({ ok: false, erro: 'desligado' });
+  if (bkTrazendo) return Promise.resolve({ ok: false, erro: 'trazendo' });
+  if (BK.pendenteTrazer) return Promise.resolve({ ok: false, erro: 'aguardando' });
+  if (bkOcupado) { bkAgendar(); return Promise.resolve({ ok: false, erro: 'ocupado' }); }
+  if (bkItens(S) === 0) return Promise.resolve({ ok: false, erro: 'vazia-local' }); /* nunca manda base vazia */
+  if (navigator.onLine === false) return Promise.resolve({ ok: false, erro: 'offline' });
+  var h = bkHash(JSON.stringify(S));
+  if (!forcar && !aceitarMenor && h === BK.hashEnviado) return Promise.resolve({ ok: true, igual: true });
+  bkOcupado = true;
+  var corpo = { acao: 'backup', codigo: BK.codigo, dados: S, enviadoEm: new Date().toISOString() };
+  if (aceitarMenor) corpo.aceitarMenor = true;
+  return bkPost(corpo, manter)
+    .then(function (r) {
+      r = r || {};
+      if (r.ok) { BK.ultimoOk = new Date().toISOString(); BK.ultimoErro = null; BK.hashEnviado = h; BK.adiadoAte = null; }
+      else BK.ultimoErro = { quando: new Date().toISOString(), erro: r.erro || 'resposta' };
+      return r;
+    }, function () {
+      BK.ultimoErro = { quando: new Date().toISOString(), erro: 'rede' };
+      return { ok: false, erro: 'rede' };
+    })
+    .then(function (r) {
+      bkOcupado = false; bkSalvar(); bkAtualizarTela();
+      /* pergunta na hora se foi a pessoa que pediu; sozinho, no maximo uma vez por dia */
+      if ((r.erro === 'encolheu' || r.erro === 'vazia') && !manter && (forcar || BK.adiadoAte !== hoje()))
+        setTimeout(function () { bkResolverMaior(r); }, 0);
+      return r;
+    });
+}
+/* o Google tem bem mais lancamentos que este aparelho: a pessoa escolhe */
+function bkResolverMaior(r) {
+  if (!bkAtivo() || document.visibilityState === 'hidden') return Promise.resolve(false);
+  var nG = r.lancamentos || 0, nA = S.lanc.length;
+  if (confirm('A cópia do Google tem ' + nG + ' lançamentos, mas este aparelho tem só ' + nA + '.\n\n' +
+              'OK = trazer a cópia do Google para este aparelho' + (nA ? ' (os ' + nA + ' daqui serão trocados por ela)' : '') + '.\n' +
+              'Cancelar = ver outra opção.'))
+    return bkTrazer(false, true);
+  if (confirm('Quer trocar a cópia do Google pelos ' + nA + ' lançamentos deste aparelho?\n\n' +
+              'OK = trocar (a cópia maior fica guardada à parte no Google).\nCancelar = não mexer agora; o app pergunta de novo amanhã.'))
+    return bkEnviar(true, false, true);
+  BK.adiadoAte = hoje(); bkSalvar();
+  return Promise.resolve(false);
+}
+/* automatico = abriu o app vazio/novo: so pergunta se existir copia com dados, sem mensagem de erro
+   semPerguntar = a pessoa ja escolheu trazer (em bkResolverMaior) */
+function bkTrazer(automatico, semPerguntar) {
+  if (!bkAtivo() || bkTrazendo) return Promise.resolve(false);
+  bkTrazendo = true;
+  clearTimeout(bkAgendar._t);
+  if (!automatico) toast('Buscando a cópia no Google...');
+  var fim = function (v) {
+    bkTrazendo = false; bkSalvar(); bkAtualizarTela();
+    if (bkAtivo() && !BK.pendenteTrazer) bkAgendar(1500);   /* manda o que foi anotado durante a busca */
+    return v;
+  };
+  return bkEsperarLivre().then(function () {
+    return bkPost({ acao: 'restaurar', codigo: BK.codigo });
+  }).then(function (r) {
+    if (!r || !r.ok || !r.dados || !Array.isArray(r.dados.lanc)) {
+      if (r && r.erro === 'sem-copia') BK.pendenteTrazer = false;   /* nada para trazer: pode mandar */
+      if (!automatico) alert(bkMsgErro(r && r.erro));
+      return fim(false);
+    }
+    if (bkItens(r.dados) === 0) {
+      BK.pendenteTrazer = false;
+      if (!automatico) alert('A cópia do Google está vazia.');
+      return fim(false);
+    }
+    var nG = r.dados.lanc.length, nA = S.lanc.length;
+    var quando = r.salvoEm ? quandoTxt(r.salvoEm) : '';
+    var de = quando ? ' (de ' + quando + ')' : '';
+    var txt = bkItens(S) === 0
+      ? 'Achei uma cópia dos seus dados no Google' + de + ', com ' + nG + ' lançamentos.\n\nOK = trazer para este aparelho.\nCancelar = começar vazio.'
+      : 'A cópia do Google' + de + ' tem ' + nG + ' lançamentos. Este aparelho tem ' + nA + '.\n\n' +
+        'OK = trocar os dados deste aparelho pela cópia do Google.\nCancelar = manter os deste aparelho.';
+    if (!semPerguntar && !confirm(txt)) {
+      BK.pendenteTrazer = false;
+      if (bkItens(S) === 0) BK.semTrazerAte = hoje();   /* "comecar vazio": nao pergunta de novo hoje */
+      else BK.adiadoAte = hoje();                        /* "manter os deste aparelho": nao insiste hoje */
+      return fim(false);
+    }
+    S = r.dados; normalizar();
+    BK.hashEnviado = bkHash(JSON.stringify(S)); BK.pendenteTrazer = false; BK.ultimoErro = null; BK.adiadoAte = null;
+    salvar();
+    V.mes = mesHoje(); fecharModal(); aplicarLetra(); irAba('mes');
+    toast('Dados trazidos do Google.');
+    return fim(true);
+  }, function () {
+    if (!automatico) alert(bkMsgErro('rede'));
+    return fim(false);   /* sem rede: continua esperando trazer */
+  }).then(null, function () {
+    if (!automatico) alert('Não consegui usar a cópia do Google. Avise quem cuida do app.');
+    BK.pendenteTrazer = false;
+    return fim(false);   /* erro inesperado: nao deixa o envio travado */
+  });
+}
+function bkIniciar() {
+  bkCarregar();
+  if (!BACKUP_URL) { if ((location.hash || '').indexOf('codigo=') > -1) bkLimparHash(); return; }
+  var ligou = bkLerLink();
+  if (bkAtivo() && bkItens(S) === 0 && !BK.pendenteTrazer && BK.semTrazerAte !== hoje()) { BK.pendenteTrazer = true; bkSalvar(); }
+  if (bkAtivo()) { if (BK.pendenteTrazer) bkTrazer(true); else bkAgendar(ligou ? 300 : 4000); }
+  avisoBackup();
+  if (bkIniciar._ok) return;   /* eventos so uma vez */
+  bkIniciar._ok = true;
+  window.addEventListener('online', function () { bkTentar(1500); });
+  window.addEventListener('hashchange', function () { if (bkLerLink()) { render(); bkTentar(300); } });
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'hidden') bkEnviar(false, true);
+  });
+}
+
 /* ---------- tela: MAIS ---------- */
 function telaMais(t) {
   t.appendChild(el('h2', null, 'Mais'));
@@ -891,6 +1133,23 @@ function telaMais(t) {
   item(c1, '💾 Exportar base completa', S.ultimoBackup ? 'última: ' + diaMes(S.ultimoBackup) : 'nunca', exportarBase);
   item(c1, '↩️ Importar base', 'de outro aparelho', importarBase);
   t.appendChild(c1);
+
+  if (BACKUP_URL) {
+    var cb = el('div', { cls: 'card' });
+    cb.appendChild(el('div', { cls: 'sec', style: 'margin-top:0' }, 'Cópia automática no Google'));
+    if (bkAtivo()) {
+      var bEnv = item(cb, '☁️ Enviar agora', bkStatus(), function () {
+        if (BK.pendenteTrazer) { bkTrazer(false); return; }
+        toast('Enviando a cópia...');
+        bkEnviar(true).then(function (r) { toast(r.ok ? 'Cópia enviada.' : bkMsgErro(r.erro)); });
+      });
+      bEnv.lastChild.id = 'bk-st';
+      item(cb, '📥 Trazer cópia do Google', 'para este aparelho', function () { bkTrazer(false); });
+    } else {
+      cb.appendChild(el('div', { cls: 'dica', style: 'margin:0' }, 'Desligada. Para ligar, abra o link que te mandaram no WhatsApp.'));
+    }
+    t.appendChild(cb);
+  }
 
   var c2 = el('div', { cls: 'card' });
   c2.appendChild(el('div', { cls: 'sec', style: 'margin-top:0' }, 'Meus cadastros'));
@@ -912,8 +1171,9 @@ function telaMais(t) {
     S = novoEstado(); salvar(); V.mes = mesHoje(); aplicarLetra(); irAba('mes'); toast('Tudo apagado.');
   });
   t.appendChild(c3);
-  t.appendChild(el('div', { cls: 'dica' },
-    'Seus dados ficam guardados só neste aparelho, sem internet e sem senha. Por isso, exporte a base uma vez por mês e guarde o arquivo no seu WhatsApp ou e-mail.'));
+  t.appendChild(el('div', { cls: 'dica' }, bkAtivo()
+    ? 'Seus dados ficam neste aparelho e, quando tem internet, uma cópia vai sozinha para o Google. Se trocar de celular, abra o mesmo link e use "Trazer cópia do Google".'
+    : 'Seus dados ficam guardados só neste aparelho, sem internet e sem senha. Por isso, exporte a base uma vez por mês e guarde o arquivo no seu WhatsApp ou e-mail.'));
 }
 function item(pai, txt, dir, cb) {
   var b = el('button', { cls: 'mi' });
@@ -921,6 +1181,7 @@ function item(pai, txt, dir, cb) {
   b.appendChild(el('span', null, dir || '›'));
   b.onclick = cb;
   pai.appendChild(b);
+  return b;
 }
 function contarParcelas() {
   var set = {};
@@ -1053,12 +1314,14 @@ function ajuda() {
 function aplicarLetra() { document.body.classList.toggle('grande', !!S.config.letraGrande); }
 function iniciar() {
   carregar();
+  bkCarregar();
   V.mes = mesHoje();
   aplicarLetra();
   Array.prototype.forEach.call(document.querySelectorAll('.nav button'), function (b) {
     b.onclick = function () { irAba(b.dataset.aba); };
   });
   render();
+  bkIniciar();
   /* so pede armazenamento permanente quando instalado no celular (no Chrome nao aparece pergunta) */
   var instalado = window.matchMedia && window.matchMedia('(display-mode: standalone)').matches;
   if (instalado && navigator.storage && navigator.storage.persist) navigator.storage.persist();
@@ -1068,6 +1331,9 @@ function iniciar() {
 }
 window.MC = { estado: function () { return S; }, V: V, render: render, salvar: salvar,
   totalMes: totalMes, guardadoAte: guardadoAte, gerarCSV: gerarCSV, novoEstado: novoEstado,
-  num: num, din: din, somaMes: somaMes, carregar: carregar, normalizar: normalizar };
+  num: num, din: din, somaMes: somaMes, carregar: carregar, normalizar: normalizar,
+  bk: function () { return BK; }, bkAtivo: bkAtivo, bkEnviar: bkEnviar, bkTrazer: bkTrazer, bkLerLink: bkLerLink,
+  bkCarregar: bkCarregar, bkHash: bkHash, bkStatus: bkStatus, bkIniciar: bkIniciar, bkResolverMaior: bkResolverMaior,
+  _testeUrl: function (u) { if (/^(localhost|127\.0\.0\.1)$/.test(location.hostname)) BACKUP_URL = u; } };
 iniciar();
 })();

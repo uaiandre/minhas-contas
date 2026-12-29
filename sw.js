@@ -1,6 +1,6 @@
 /* Guarda o app no aparelho: abre sempre da copia guardada (rapido, mesmo
    com internet fraca) e busca a versao nova por tras para a proxima vez. */
-var CACHE = 'minhas-contas-v2';
+var CACHE = 'minhas-contas-v3';
 var ARQ = ['./', './index.html', './app.css', './app.js', './manifest.webmanifest',
            './icone-192.png', './icone-512.png', './icone-512-mask.png'];
 function nada() {}
